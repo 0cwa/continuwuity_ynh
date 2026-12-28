@@ -205,6 +205,9 @@ continuwuity_snapshot_data() (
             || ynh_die "An S3 media manifest already exists in the backup workspace; refusing to overwrite it."
         continuwuity_require_local_data_mounts
         continuwuity_validate_s3_media_data "$data_dir" live
+        # The Python helper needs an external executable, even for empty buckets.
+        [[ -x "$(type -P rclone)" ]] \
+            || ynh_die "S3 media backups require rclone. Install rclone or make it executable on PATH before retrying."
     else
         continuwuity_require_local_media
     fi

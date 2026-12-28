@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -124,6 +125,14 @@ class SnapshotTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        # Keep the host's rclone out of both local and S3 backup tests.
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for tool in (
+            "awk", "bash", "cat", "cp", "df", "dirname", "du", "find", "findmnt",
+            "mkdir", "mktemp", "mv", "realpath", "rm",
+        ):
+            (self.bin / tool).symlink_to(shutil.which(tool))
         self.data = self.root / "source" / "continuwuity"
         self.data.mkdir(parents=True)
         (self.data / "CURRENT").write_text("original database\n")
@@ -142,6 +151,7 @@ class SnapshotTests(unittest.TestCase):
     def run_snapshot(self, **overrides):
         env = dict(os.environ)
         env.update(
+            PATH=str(self.bin),
             PACKAGE=str(PACKAGE),
             YNH_APP_BASEDIR=str(PACKAGE),
             app="continuwuity",
@@ -359,9 +369,12 @@ class SnapshotTests(unittest.TestCase):
         ]
         self.assertEqual(staging_paths, [])
 
-    def test_s3_backup_matches_stopped_database_with_verified_manifest(self):
+    def run_s3_snapshot(self, *, with_rclone=True, **overrides):
         (self.data / "media" / "example").unlink()
-        result = self.run_snapshot(
+        if with_rclone:
+            # Only the stubbed Python helper should handle remote operations.
+            (self.bin / "rclone").symlink_to(shutil.which("false"))
+        return self.run_snapshot(
             media_backend="s3",
             media_s3_key_prefix="continuwuity/media",
             media_s3_endpoint="https://s3.example.test",
@@ -370,7 +383,19 @@ class SnapshotTests(unittest.TestCase):
             media_s3_backup_bucket="media-snapshots",
             media_s3_access_key_id="access-secret-test",
             media_s3_secret_access_key="private-secret-test",
+            **overrides,
         )
+
+    def test_missing_rclone_rejects_s3_backup_before_service_stop(self):
+        result = self.run_s3_snapshot(with_rclone=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rclone", result.stderr)
+        self.assertEqual(self.event_lines(), ["parent-exit"])
+        self.assertFalse(self.snapshot.exists())
+        self.assertFalse((self.backup / "continuwuity-s3-media.json").exists())
+
+    def test_s3_backup_matches_stopped_database_with_verified_manifest(self):
+        result = self.run_s3_snapshot()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             self.event_lines(),
@@ -381,18 +406,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(manifest.read_text(), '{"schema_version":1}\n')
 
     def test_s3_snapshot_failure_restarts_service_without_publishing_database(self):
-        (self.data / "media" / "example").unlink()
-        result = self.run_snapshot(
-            FAIL_S3_HELPER="1",
-            media_backend="s3",
-            media_s3_key_prefix="continuwuity/media",
-            media_s3_endpoint="https://s3.example.test",
-            media_s3_region="us-east-1",
-            media_s3_bucket="live-media",
-            media_s3_backup_bucket="media-snapshots",
-            media_s3_access_key_id="access-secret-test",
-            media_s3_secret_access_key="private-secret-test",
-        )
+        result = self.run_s3_snapshot(FAIL_S3_HELPER="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Could not create and verify the remote S3 media snapshot", result.stderr)
         self.assertEqual(
