@@ -80,12 +80,21 @@ df() {
     fi
 }
 find() {
+    if [[ "${FAIL_DATA_FIND:-0}" == 1 && "$1" == "$data_dir" ]]; then
+        return 42
+    fi
     if [[ "${FAIL_ARCHIVE_FIND:-0}" == 1 \
         && "$1" == "$YNH_APP_BACKUP_DIR$data_dir/media" ]]; then
         printf '%s/partial-result\n' "$1"
         return 42
     fi
     command find "$@"
+}
+mv() {
+    if [[ "${FAIL_MOVE_ASIDE:-0}" == 1 && "${@: -1}" == */failed-data ]]; then
+        return 43
+    fi
+    command mv "$@"
 }
 ynh_restore() {
     printf 'ynh_restore:%s\n' "$1" >> "$TEST_ROOT/events.log"
@@ -100,6 +109,10 @@ ynh_restore() {
         [[ "${FAIL_AT:-}" != install ]] || return 17
     elif [[ "$1" == "$data_dir" ]]; then
         mkdir -p "$data_dir"
+        if [[ -n "${RESTORE_ONLY:-}" ]]; then
+            cp -a -- "$YNH_APP_BACKUP_DIR$data_dir/$RESTORE_ONLY" "$data_dir/"
+            return 0
+        fi
         cp -a -- "$YNH_APP_BACKUP_DIR$data_dir/." "$data_dir/"
         [[ "${FAIL_AT:-}" != data ]] || return 18
     else
@@ -226,6 +239,44 @@ class RestoreTransactionTests(unittest.TestCase):
         self.assertTrue((self.data / "media" / "new.bin").is_file())
         self.assertFalse((self.data / "media" / "original.bin").exists())
         self.assertFalse(list(self.data.parent.glob(".continuwuity-restore-rollback.*")))
+
+    def test_existing_data_scan_failure_aborts_before_restore(self):
+        result = self.invoke(FAIL_DATA_FIND="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot inspect existing", result.stderr)
+        self.assert_original_data()
+        self.assertEqual((self.install / "continuwuity").read_text(), "original binary\n")
+
+    def test_partial_restore_with_success_status_rolls_back_before_start(self):
+        for copied, missing in (("media", "RocksDB CURRENT marker"), ("CURRENT", "media directory")):
+            with self.subTest(copied=copied):
+                result = self.invoke(RESTORE_ONLY=copied)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(missing, result.stderr)
+                self.assertFalse((self.root / "service-started").exists())
+                self.assert_original_data()
+
+    def test_local_archive_without_media_directory_can_still_restore(self):
+        (self.snapshot / "media" / "new.bin").unlink()
+        (self.snapshot / "media").rmdir()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.data / "CURRENT").read_text(), "restored database\n")
+
+    def test_failed_move_aside_preserves_original_outside_replacement_across_retry(self):
+        result = self.invoke(FAIL_AT="ready", FAIL_MOVE_ASIDE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Automatic rollback failed", result.stderr)
+        rollback, = self.data.parent.glob(".continuwuity-restore-rollback.*")
+        original = rollback / "original"
+        self.assertEqual((original / "CURRENT").read_text(), "original database\n")
+        self.assertFalse((self.data / "original").exists())
+
+        retry = self.invoke()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual((self.data / "CURRENT").read_text(), "restored database\n")
+        self.assertEqual((original / "CURRENT").read_text(), "original database\n")
+        self.assertEqual((original / "media" / "original.bin").read_text(), "original media\n")
 
     def test_s3_restore_copies_to_new_prefix_before_switch_and_persists_after_ready(self):
         self.prepare_s3_archive()

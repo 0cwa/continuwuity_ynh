@@ -27,6 +27,7 @@ archive_media_backend="$(continuwuity_archive_media_backend)" \
     || ynh_die "Could not determine the archived media backend."
 archive_s3_manifest="$(continuwuity_s3_manifest_path)"
 restore_s3_media=0
+restore_local_media_dir=0
 if [[ -e "$archive_s3_manifest" || -L "$archive_s3_manifest" ]]; then
     [[ "$archive_media_backend" == s3 && -f "$archive_s3_manifest" && -s "$archive_s3_manifest" && ! -L "$archive_s3_manifest" ]] \
         || ynh_die "The archive's S3 media manifest is invalid or inconsistent with its config."
@@ -36,6 +37,10 @@ elif [[ "$archive_media_backend" == s3 ]]; then
 else
     continuwuity_require_local_media
     continuwuity_validate_media_tree "$archive_data/media" archived
+    # ynh_restore may move the archive tree, so remember what to expect now.
+    if [[ -d "$archive_data/media" ]]; then
+        restore_local_media_dir=1
+    fi
 fi
 # Old data is kept until the restore is verified, so both copies must fit.
 continuwuity_check_restore_space "$archive_data"
@@ -177,8 +182,10 @@ continuwuity_restore_cleanup() {
                 mv -- "$data_dir" "$restore_rollback_dir/failed-data" || rollback_failed=1
             fi
         fi
-        if [[ "$rollback_safe" -eq 1 && "$restore_had_existing_data" -eq 1 ]]; then
-            mv -- "$restore_rollback_dir/original" "$data_dir" || rollback_failed=1
+        # If the replacement could not be moved aside, a plain mv would put
+        # the original inside it, where a retry could delete both copies.
+        if [[ "$rollback_failed" -eq 0 && "$restore_had_existing_data" -eq 1 ]]; then
+            mv --no-target-directory -- "$restore_rollback_dir/original" "$data_dir" || rollback_failed=1
         fi
         if [[ "$rollback_safe" -eq 1 && "$restore_config_state_recorded" -eq 1 ]]; then
             if [[ -d "$install_dir" && ! -L "$install_dir" ]]; then
@@ -254,8 +261,12 @@ if [[ -e "/etc/systemd/system/$app.service" ]]; then
 fi
 
 existing_data=0
-if [[ -d "$data_dir" && -n "$(find "$data_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
-    existing_data=1
+if [[ -d "$data_dir" ]]; then
+    first_entry="$(find "$data_dir" -mindepth 1 -maxdepth 1 -print -quit)" \
+        || ynh_die "Cannot inspect existing Continuwuity data; refusing to replace it."
+    if [[ -n "$first_entry" ]]; then
+        existing_data=1
+    fi
 fi
 if [[ "$existing_data" -eq 1 || "$existing_config" -eq 1 || "$existing_overrides" -eq 1 ]]; then
     mountpoint --quiet "$data_dir" \
@@ -280,6 +291,16 @@ fi
 ynh_script_progression "Restoring Continuwuity and its complete data snapshot..."
 ynh_restore "$install_dir"
 ynh_restore "$data_dir"
+# A skipped or partial restore must not let the daemon initialize a new
+# database and pass readiness with the old history missing.
+[[ -d "$data_dir" && ! -L "$data_dir" ]] \
+    || ynh_die "The restored Continuwuity data directory is missing or unsafe."
+continuwuity_validate_rocksdb_marker "$data_dir" \
+    "The restored database lacks a valid RocksDB CURRENT marker. Refusing to start Continuwuity."
+if [[ "$restore_local_media_dir" -eq 1 ]]; then
+    [[ -d "$data_dir/media" && ! -L "$data_dir/media" ]] \
+        || ynh_die "The archived media directory was not restored safely. Refusing to start Continuwuity."
+fi
 
 ynh_script_progression "Restoring YunoHost integrations..."
 continuwuity_dex_setup
