@@ -137,8 +137,9 @@ continuwuity_restore_install_file() {
     local path="$install_dir/$1" backup="$restore_rollback_dir/original-$1" staged
     [[ ! -e "$path" || -f "$path" || -L "$path" ]] || return 1
     if [[ "${restore_present[$1]:-0}" -eq 0 ]]; then
-        rm -f -- "$path"
-        return
+        # A bare return in Bash 5.2's EXIT trap inherits the restore failure.
+        rm -f -- "$path" || return 1
+        return 0
     fi
     [[ -f "$backup" && ! -L "$backup" ]] || return 1
     staged="$(mktemp -- "$install_dir/.restore-$1.XXXXXXXX")" || return 1
