@@ -90,11 +90,21 @@ find() {
     fi
     command find "$@"
 }
+cp() {
+    if [[ "${FAIL_BINARY_COPY:-0}" == 1 && "${@: -2:1}" == */original-continuwuity ]]; then
+        printf 'incomplete' > "${@: -1}"
+        return 44
+    fi
+    command cp "$@"
+}
 mv() {
     if [[ "${FAIL_MOVE_ASIDE:-0}" == 1 && "${@: -1}" == */failed-data ]]; then
         return 43
     fi
     command mv "$@"
+    if [[ "${FAIL_AT:-}" == rename && "${@: -1}" == */original ]]; then
+        kill -TERM "$BASHPID"
+    fi
 }
 ynh_restore() {
     printf 'ynh_restore:%s\n' "$1" >> "$TEST_ROOT/events.log"
@@ -106,6 +116,7 @@ ynh_restore() {
             cp -- "$YNH_APP_BACKUP_DIR$install_dir/overrides.toml" "$install_dir/overrides.toml"
         fi
         printf 'new binary\n' > "$install_dir/continuwuity"
+        chmod 750 "$install_dir/continuwuity"
         [[ "${FAIL_AT:-}" != install ]] || return 17
     elif [[ "$1" == "$data_dir" ]]; then
         mkdir -p "$data_dir"
@@ -119,7 +130,7 @@ ynh_restore() {
         return 31
     fi
 }
-continuwuity_dex_setup() { :; }
+continuwuity_dex_setup() { printf '# new OIDC settings\n' > "$install_dir/oidc.toml"; }
 continuwuity_configure() {
     if [[ "${media_backend:-local}" == s3 ]]; then
         printf '[global]\nmedia_backend = "s3"\n[global.media_s3]\nbucket = "%s"\nkey_prefix = "%s"\n' \
@@ -138,6 +149,9 @@ continuwuity_permissions() { :; }
 continuwuity_register_service() { :; }
 continuwuity_wait_ready() {
     : > "$TEST_ROOT/service-started"
+    if [[ "${FAIL_AT:-}" == interrupt ]]; then
+        kill -TERM "$BASHPID"
+    fi
     [[ "${FAIL_AT:-}" != ready ]] || return 20
 }
 builtin source "$PACKAGE/scripts/restore"
@@ -235,6 +249,7 @@ class RestoreTransactionTests(unittest.TestCase):
     def test_success_replaces_data_and_removes_original_rollback_copy(self):
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.install / "continuwuity").read_text(), "new binary\n")
         self.assertEqual((self.data / "CURRENT").read_text(), "restored database\n")
         self.assertTrue((self.data / "media" / "new.bin").is_file())
         self.assertFalse((self.data / "media" / "original.bin").exists())
@@ -319,12 +334,24 @@ class RestoreTransactionTests(unittest.TestCase):
         config.symlink_to(external)
         result = self.invoke(**self.s3_settings())
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("existing Continuwuity config is not a regular file", result.stderr)
+        self.assertIn("config.toml is not a regular file", result.stderr)
         self.assert_original_database()
         self.assertTrue(config.is_symlink())
         self.assertEqual(external.read_text(), "old config\n")
         self.assertFalse((self.root / "events.log").exists())
         self.assertFalse((self.root / "systemctl.log").exists())
+
+    def test_symlinked_binary_is_rejected_before_restore(self):
+        binary = self.install / "continuwuity"
+        target = self.root / "other-binary"
+        binary.rename(target)
+        binary.symlink_to(target)
+        result = self.invoke()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "events.log").exists())
+        self.assertTrue(binary.is_symlink())
+        self.assertEqual(target.read_text(), "original binary\n")
+        self.assert_original_data()
 
     def test_tampered_s3_snapshot_fails_before_local_mutation(self):
         self.prepare_s3_archive()
@@ -399,21 +426,45 @@ class RestoreTransactionTests(unittest.TestCase):
                 self.assertIn("Original data recovered", result.stderr)
                 self.assertFalse(list(self.data.parent.glob(".continuwuity-restore-rollback.*")))
 
-    def test_failed_local_restore_restores_preexisting_config_and_overrides(self):
-        config = self.install / "config.toml"
-        overrides = self.install / "overrides.toml"
-        config.write_text("# previous live config\n")
-        overrides.write_text("# previous live overrides\n")
+    def test_readiness_failure_or_interruption_restores_matching_files_before_retry(self):
+        binary = self.install / "continuwuity"
+        binary.chmod(0o700)
+        for name in ("config.toml", "overrides.toml", "oidc.toml"):
+            (self.install / name).write_text(f"# previous {name}\n")
+        for phase in ("rename", "ready", "interrupt"):
+            with self.subTest(phase=phase):
+                result = self.invoke(FAIL_AT=phase)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Original data recovered", result.stderr)
+                self.assert_original_data()
+                self.assertEqual(binary.read_text(), "original binary\n")
+                self.assertEqual(binary.stat().st_mode & 0o777, 0o700)
+                for name in ("config.toml", "overrides.toml", "oidc.toml"):
+                    self.assertEqual((self.install / name).read_text(), f"# previous {name}\n")
+                self.assertFalse(list(self.data.parent.glob(".continuwuity-restore-rollback.*")))
 
-        result = self.invoke(FAIL_AT="ready")
+        retry = self.invoke()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(binary.read_text(), "new binary\n")
+        self.assertEqual((self.data / "CURRENT").read_text(), "restored database\n")
 
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assert_original_database()
-        self.assertEqual(config.read_text(), "# previous live config\n")
-        self.assertEqual(overrides.read_text(), "# previous live overrides\n")
-        self.assertFalse(list(self.data.parent.glob(".continuwuity-restore-rollback.*")))
+    def test_partial_binary_rollback_keeps_the_original_set_across_retry(self):
+        (self.install / "config.toml").write_text("# previous config\n")
+        result = self.invoke(FAIL_AT="ready", FAIL_BINARY_COPY="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Automatic rollback failed", result.stderr)
+        self.assertEqual((self.install / "continuwuity").read_text(), "new binary\n")
+        self.assertFalse(list(self.install.glob(".restore-*")))
+        rollback, = self.data.parent.glob(".continuwuity-restore-rollback.*")
 
-    def test_failed_local_restore_removes_config_and_overrides_that_were_absent(self):
+        retry = self.invoke()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual((rollback / "original-continuwuity").read_text(), "original binary\n")
+        self.assertEqual((rollback / "original-config.toml").read_text(), "# previous config\n")
+        self.assertEqual((rollback / "original" / "CURRENT").read_text(), "original database\n")
+
+    def test_failed_local_restore_removes_install_files_that_were_absent(self):
+        (self.install / "continuwuity").unlink()
         config = self.install / "config.toml"
         overrides = self.install / "overrides.toml"
         config.unlink(missing_ok=True)
@@ -427,6 +478,8 @@ class RestoreTransactionTests(unittest.TestCase):
         self.assertFalse(config.is_symlink())
         self.assertFalse(overrides.exists())
         self.assertFalse(overrides.is_symlink())
+        self.assertFalse((self.install / "continuwuity").exists())
+        self.assertFalse((self.install / "oidc.toml").exists())
         self.assertFalse(list(self.data.parent.glob(".continuwuity-restore-rollback.*")))
 
     def test_failed_service_stop_during_rollback_retains_original_outside_live_data(self):
@@ -445,6 +498,8 @@ class RestoreTransactionTests(unittest.TestCase):
         # writing; do not delete or rename it after systemd failed to stop it.
         self.assertEqual((self.data / "CURRENT").read_text(), "restored database\n")
         self.assertFalse((rollback_dirs[0] / "failed-data").exists())
+        self.assertEqual((self.install / "continuwuity").read_text(), "new binary\n")
+        self.assertEqual((rollback_dirs[0] / "original-continuwuity").read_text(), "original binary\n")
 
     def test_start_error_after_partial_launch_and_failed_stop_preserve_both_trees(self):
         result = self.invoke(

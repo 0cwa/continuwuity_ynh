@@ -55,8 +55,6 @@ fi
 restore_media_target_bucket=""
 restore_media_target_prefix=""
 restore_s3_target_prepared=0
-existing_config=0
-existing_overrides=0
 
 if [[ "$restore_s3_media" -eq 1 ]]; then
     # An S3-backed archive should contain only the DB locally; the remote
@@ -84,16 +82,16 @@ if [[ -e "$install_dir" || -L "$install_dir" ]]; then
     [[ -d "$install_dir" && ! -L "$install_dir" ]] \
         || ynh_die "The existing Continuwuity install directory is not a real directory; refusing a reversible restore."
 fi
-if [[ -e "$install_dir/config.toml" || -L "$install_dir/config.toml" ]]; then
-    [[ -f "$install_dir/config.toml" && ! -L "$install_dir/config.toml" ]] \
-        || ynh_die "The existing Continuwuity config is not a regular file; refusing a reversible restore."
-    existing_config=1
-fi
-if [[ -e "$install_dir/overrides.toml" || -L "$install_dir/overrides.toml" ]]; then
-    [[ -f "$install_dir/overrides.toml" && ! -L "$install_dir/overrides.toml" ]] \
-        || ynh_die "The existing Continuwuity overrides are not a regular file; refusing a reversible restore."
-    existing_overrides=1
-fi
+# Keep the executable and the configuration files used by ExecStart together.
+restore_install_files=(continuwuity config.toml overrides.toml oidc.toml)
+declare -A restore_present=()
+for restore_file in "${restore_install_files[@]}"; do
+    if [[ -e "$install_dir/$restore_file" || -L "$install_dir/$restore_file" ]]; then
+        [[ -f "$install_dir/$restore_file" && ! -L "$install_dir/$restore_file" ]] \
+            || ynh_die "The existing Continuwuity file $restore_file is not a regular file; refusing a reversible restore."
+        restore_present[$restore_file]=1
+    fi
+done
 
 # Check dependencies BEFORE moving any retained data or overwriting binaries.
 # The actual Dex client registration still happens after files are restored.
@@ -125,37 +123,30 @@ fi
 # deletes a target larger than 500 MB before proving the replacement works.
 # Keep the old data until the new daemon passes readiness checks.
 restore_rollback_dir=""
-restore_had_existing_data=0
-restore_had_existing_config=0
-restore_had_existing_overrides=0
-restore_config_state_recorded=0
+restore_install_attempted=0
 restore_service_start_attempted=0
 restore_succeeded=0
 restore_settings_update_attempted=0
 
-# Restore one saved configuration file, or remove it if it was absent before
-# the attempted restore. Never remove an unexpected directory or special file.
-continuwuity_restore_config_file() {
-    local name="$1" was_present="$2" path="$install_dir/$1"
-    local backup="$restore_rollback_dir/original-$1" failed=0
-    if [[ "$was_present" -eq 1 ]]; then
-        [[ -f "$backup" && ! -L "$backup" ]] || return 1
+# Stage on the installation filesystem so an interrupted copy cannot publish
+# a partial executable. Keep the saved file until the whole rollback succeeds.
+continuwuity_restore_install_file() {
+    local path="$install_dir/$1" backup="$restore_rollback_dir/original-$1" staged
+    [[ ! -e "$path" || -f "$path" || -L "$path" ]] || return 1
+    if [[ "${restore_present[$1]:-0}" -eq 0 ]]; then
+        rm -f -- "$path"
+        return
     fi
-    if [[ -e "$path" || -L "$path" ]]; then
-        if [[ -f "$path" || -L "$path" ]]; then
-            rm -f -- "$path" || failed=1
-        else
-            failed=1
-        fi
+    [[ -f "$backup" && ! -L "$backup" ]] || return 1
+    staged="$(mktemp -- "$install_dir/.restore-$1.XXXXXXXX")" || return 1
+    if ! cp -p -- "$backup" "$staged" || ! mv -fT -- "$staged" "$path"; then
+        rm -f -- "$staged"
+        return 1
     fi
-    if [[ "$was_present" -eq 1 && ! -e "$path" && ! -L "$path" ]]; then
-        cp -p -- "$backup" "$path" || failed=1
-    fi
-    return "$failed"
 }
 
 continuwuity_restore_cleanup() {
-    local status=$? rollback_failed=0 rollback_safe=1
+    local status=$? rollback_failed=0 rollback_safe=1 restore_had_existing_data=0 file
     trap - EXIT INT TERM
     set +e
     set +x
@@ -165,13 +156,12 @@ continuwuity_restore_cleanup() {
         rollback_failed=1
         rollback_safe=0
     fi
-    if [[ "$restore_succeeded" -eq 0 \
-        && ( "$restore_had_existing_data" -eq 1 \
-            || "$restore_had_existing_config" -eq 1 \
-            || "$restore_had_existing_overrides" -eq 1 \
-            || "$restore_config_state_recorded" -eq 1 \
-            || "$restore_settings_update_attempted" -eq 1 ) ]]; then
-        ynh_print_warn "Restoration failed; recovering the original data and storage configuration."
+    # A signal can arrive after mv completes but before the next assignment.
+    if [[ -n "$restore_rollback_dir" && -d "$restore_rollback_dir/original" ]]; then
+        restore_had_existing_data=1
+    fi
+    if [[ "$restore_succeeded" -eq 0 && ( "$restore_install_attempted" -eq 1 || "$restore_had_existing_data" -eq 1 ) ]]; then
+        ynh_print_warn "Restoration failed; recovering the original data, binary and configuration."
         # A readiness/start failure can leave the new daemon running. Never
         # move or delete its data tree unless systemd confirms it stopped.
         if [[ "$rollback_safe" -eq 1 && "$restore_had_existing_data" -eq 1 \
@@ -182,18 +172,19 @@ continuwuity_restore_cleanup() {
                 mv -- "$data_dir" "$restore_rollback_dir/failed-data" || rollback_failed=1
             fi
         fi
-        # If the replacement could not be moved aside, a plain mv would put
-        # the original inside it, where a retry could delete both copies.
-        if [[ "$rollback_failed" -eq 0 && "$restore_had_existing_data" -eq 1 ]]; then
-            mv --no-target-directory -- "$restore_rollback_dir/original" "$data_dir" || rollback_failed=1
-        fi
-        if [[ "$rollback_safe" -eq 1 && "$restore_config_state_recorded" -eq 1 ]]; then
+        # Leave the original set together for recovery if the replacement
+        # cannot be moved aside or the installed files cannot be restored.
+        if [[ "$rollback_failed" -eq 0 && "$restore_install_attempted" -eq 1 ]]; then
             if [[ -d "$install_dir" && ! -L "$install_dir" ]]; then
-                continuwuity_restore_config_file config.toml "$restore_had_existing_config" || rollback_failed=1
-                continuwuity_restore_config_file overrides.toml "$restore_had_existing_overrides" || rollback_failed=1
+                for file in "${restore_install_files[@]}"; do
+                    continuwuity_restore_install_file "$file" || rollback_failed=1
+                done
             else
                 rollback_failed=1
             fi
+        fi
+        if [[ "$rollback_failed" -eq 0 && "$restore_had_existing_data" -eq 1 ]]; then
+            mv --no-target-directory -- "$restore_rollback_dir/original" "$data_dir" || rollback_failed=1
         fi
         if [[ "$rollback_safe" -eq 1 && "$restore_settings_update_attempted" -eq 1 ]]; then
             ynh_app_setting_set --key=media_backend --value="$restore_previous_media_backend" \
@@ -212,11 +203,11 @@ continuwuity_restore_cleanup() {
             if [[ "$restore_had_existing_data" -eq 1 ]]; then
                 ynh_print_warn "Original data recovered at $data_dir."
             else
-                ynh_print_warn "Original storage configuration recovered."
+                ynh_print_warn "Original installation files recovered."
             fi
             ynh_print_warn "YunoHost may have cleaned up the failed app; restore a verified complete backup to reinstall it."
         else
-            ynh_print_warn "Automatic rollback failed. Retained original data/config are in or beside $restore_rollback_dir; do not delete them."
+            ynh_print_warn "Automatic rollback failed. Retained original data, binary and configuration are in or beside $restore_rollback_dir; do not delete them."
         fi
         status=1
     fi
@@ -237,13 +228,10 @@ continuwuity_restore_cleanup() {
             # bytes are disposable; a failed deletion leaves an explicit warning.
             rm -rf -- "$restore_rollback_dir/failed-data" \
                 || ynh_print_warn "Review failed restore residue at $restore_rollback_dir."
-            rm -f -- "$restore_rollback_dir/original-config.toml" \
-                || ynh_print_warn "Review retained restore config at $restore_rollback_dir."
-            rm -f -- "$restore_rollback_dir/original-overrides.toml" \
-                || ynh_print_warn "Review retained restore overrides at $restore_rollback_dir."
-            rm -f -- "$restore_rollback_dir/original-config.toml.tmp" \
-                "$restore_rollback_dir/original-overrides.toml.tmp" \
-                || ynh_print_warn "Review incomplete rollback config copies at $restore_rollback_dir."
+            for file in "${restore_install_files[@]}"; do
+                rm -f -- "$restore_rollback_dir/original-$file" \
+                    || ynh_print_warn "Review retained restore files at $restore_rollback_dir."
+            done
             rmdir -- "$restore_rollback_dir" 2>/dev/null \
                 || ynh_print_warn "Review retained restore files at $restore_rollback_dir."
         fi
@@ -268,27 +256,21 @@ if [[ -d "$data_dir" ]]; then
         existing_data=1
     fi
 fi
-if [[ "$existing_data" -eq 1 || "$existing_config" -eq 1 || "$existing_overrides" -eq 1 ]]; then
+if [[ "$existing_data" -eq 1 || "${#restore_present[@]}" -gt 0 ]]; then
     mountpoint --quiet "$data_dir" \
         && ynh_die "Cannot safely replace a mounted data directory. Restore to a local directory instead."
     restore_rollback_dir="$(mktemp -d -- "$(dirname "$data_dir")/.$app-restore-rollback.XXXXXXXX")"
     chmod 700 "$restore_rollback_dir"
-    if [[ "$existing_config" -eq 1 ]]; then
-        cp -p -- "$install_dir/config.toml" "$restore_rollback_dir/original-config.toml"
-        restore_had_existing_config=1
-    fi
-    if [[ "$existing_overrides" -eq 1 ]]; then
-        cp -p -- "$install_dir/overrides.toml" "$restore_rollback_dir/original-overrides.toml"
-        restore_had_existing_overrides=1
-    fi
+    for restore_file in "${!restore_present[@]}"; do
+        cp -p -- "$install_dir/$restore_file" "$restore_rollback_dir/original-$restore_file"
+    done
 fi
-restore_config_state_recorded=1
 if [[ "$existing_data" -eq 1 ]]; then
     mv -- "$data_dir" "$restore_rollback_dir/original"
-    restore_had_existing_data=1
 fi
 
 ynh_script_progression "Restoring Continuwuity and its complete data snapshot..."
+restore_install_attempted=1
 ynh_restore "$install_dir"
 ynh_restore "$data_dir"
 # A skipped or partial restore must not let the daemon initialize a new
