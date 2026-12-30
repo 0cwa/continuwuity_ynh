@@ -8,6 +8,10 @@ import unittest
 
 
 PACKAGE = Path(__file__).resolve().parents[1]
+CONFIG_FILES = (
+    "config.toml", "overrides.toml", "oidc.toml", "oidc-client-secret",
+    "registration-token", "turn-secret", "smtp-uri",
+)
 
 HARNESS = r'''
 set -e
@@ -44,7 +48,9 @@ ynh_app_setting_set() {
     done
     printf '%s=%s\n' "$key" "$value" >> "$TEST_ROOT/settings.log"
     if [[ "${FAIL_SETTING_KEY:-}" == "$key" ]]; then
-        unset FAIL_SETTING_KEY
+        if [[ "${FAIL_SETTING_PERSISTENT:-0}" != 1 ]]; then
+            unset FAIL_SETTING_KEY
+        fi
         return 45
     fi
 }
@@ -101,7 +107,7 @@ mv() {
     if [[ "${FAIL_MOVE_ASIDE:-0}" == 1 && "${@: -1}" == */failed-data ]]; then
         return 43
     fi
-    command mv "$@"
+    command mv "$@" || return $?
     if [[ "${FAIL_AT:-}" == rename && "${@: -1}" == */original ]]; then
         kill -TERM "$BASHPID"
     fi
@@ -130,8 +136,15 @@ ynh_restore() {
         return 31
     fi
 }
-continuwuity_dex_setup() { printf '# new OIDC settings\n' > "$install_dir/oidc.toml"; }
+continuwuity_dex_setup() {
+    printf '# new OIDC settings\n' > "$install_dir/oidc.toml"
+    printf 'replacement\n' > "$install_dir/oidc-client-secret"
+}
 continuwuity_configure() {
+    local file
+    for file in registration-token turn-secret smtp-uri; do
+        printf 'replacement\n' > "$install_dir/$file"
+    done
     if [[ "${media_backend:-local}" == s3 ]]; then
         printf '[global]\nmedia_backend = "s3"\n[global.media_s3]\nbucket = "%s"\nkey_prefix = "%s"\n' \
             "${media_s3_restore_bucket:-$media_s3_bucket}" \
@@ -411,6 +424,21 @@ class RestoreTransactionTests(unittest.TestCase):
         self.assertIn("media_s3_key_prefix=continuwuity/media", (self.root / "settings.log").read_text())
         self.assertFalse(list(self.data.parent.glob(".continuwuity-restore-rollback.*")))
 
+    def test_persistent_s3_settings_failure_retains_original_set_across_retry(self):
+        self.prepare_s3_archive()
+        result = self.invoke(
+            FAIL_SETTING_KEY="media_s3_key_prefix", FAIL_SETTING_PERSISTENT="1",
+            **self.s3_settings(),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Automatic rollback failed", result.stderr)
+        rollback, = self.data.parent.glob(".continuwuity-restore-rollback.*")
+
+        retry = self.invoke(**self.s3_settings())
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual((rollback / "original" / "CURRENT").read_text(), "original database\n")
+        self.assertEqual((rollback / "original-continuwuity").read_text(), "original binary\n")
+
     def test_failures_after_swap_restore_original_database_and_media(self):
         for phase in ("install", "data", "config", "ready"):
             with self.subTest(phase=phase):
@@ -429,7 +457,7 @@ class RestoreTransactionTests(unittest.TestCase):
     def test_readiness_failure_or_interruption_restores_matching_files_before_retry(self):
         binary = self.install / "continuwuity"
         binary.chmod(0o700)
-        for name in ("config.toml", "overrides.toml", "oidc.toml"):
+        for name in CONFIG_FILES:
             (self.install / name).write_text(f"# previous {name}\n")
         for phase in ("rename", "ready", "interrupt"):
             with self.subTest(phase=phase):
@@ -439,7 +467,7 @@ class RestoreTransactionTests(unittest.TestCase):
                 self.assert_original_data()
                 self.assertEqual(binary.read_text(), "original binary\n")
                 self.assertEqual(binary.stat().st_mode & 0o777, 0o700)
-                for name in ("config.toml", "overrides.toml", "oidc.toml"):
+                for name in CONFIG_FILES:
                     self.assertEqual((self.install / name).read_text(), f"# previous {name}\n")
                 self.assertFalse(list(self.data.parent.glob(".continuwuity-restore-rollback.*")))
 
@@ -465,21 +493,12 @@ class RestoreTransactionTests(unittest.TestCase):
 
     def test_failed_local_restore_removes_install_files_that_were_absent(self):
         (self.install / "continuwuity").unlink()
-        config = self.install / "config.toml"
-        overrides = self.install / "overrides.toml"
-        config.unlink(missing_ok=True)
-        overrides.unlink(missing_ok=True)
 
         result = self.invoke(FAIL_AT="ready")
 
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assert_original_database()
-        self.assertFalse(config.exists())
-        self.assertFalse(config.is_symlink())
-        self.assertFalse(overrides.exists())
-        self.assertFalse(overrides.is_symlink())
-        self.assertFalse((self.install / "continuwuity").exists())
-        self.assertFalse((self.install / "oidc.toml").exists())
+        self.assertEqual(list(self.install.iterdir()), [])
         self.assertFalse(list(self.data.parent.glob(".continuwuity-restore-rollback.*")))
 
     def test_failed_service_stop_during_rollback_retains_original_outside_live_data(self):

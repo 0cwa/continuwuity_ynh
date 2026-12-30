@@ -82,8 +82,11 @@ if [[ -e "$install_dir" || -L "$install_dir" ]]; then
     [[ -d "$install_dir" && ! -L "$install_dir" ]] \
         || ynh_die "The existing Continuwuity install directory is not a real directory; refusing a reversible restore."
 fi
-# Keep the executable and the configuration files used by ExecStart together.
-restore_install_files=(continuwuity config.toml overrides.toml oidc.toml)
+# Keep the executable, its configuration and the files referenced by it together.
+restore_install_files=(
+    continuwuity config.toml overrides.toml oidc.toml
+    registration-token turn-secret smtp-uri oidc-client-secret
+)
 declare -A restore_present=()
 for restore_file in "${restore_install_files[@]}"; do
     if [[ -e "$install_dir/$restore_file" || -L "$install_dir/$restore_file" ]]; then
@@ -183,9 +186,6 @@ continuwuity_restore_cleanup() {
                 rollback_failed=1
             fi
         fi
-        if [[ "$rollback_failed" -eq 0 && "$restore_had_existing_data" -eq 1 ]]; then
-            mv --no-target-directory -- "$restore_rollback_dir/original" "$data_dir" || rollback_failed=1
-        fi
         if [[ "$rollback_safe" -eq 1 && "$restore_settings_update_attempted" -eq 1 ]]; then
             ynh_app_setting_set --key=media_backend --value="$restore_previous_media_backend" \
                 || rollback_failed=1
@@ -198,6 +198,11 @@ continuwuity_restore_cleanup() {
             media_backend="$restore_previous_media_backend"
             media_s3_bucket="$restore_previous_media_s3_bucket"
             media_s3_key_prefix="$restore_previous_media_s3_key_prefix"
+        fi
+        # A retry can replace the live directory. Keep the saved database
+        # outside it until both file and settings recovery have succeeded.
+        if [[ "$rollback_failed" -eq 0 && "$restore_had_existing_data" -eq 1 ]]; then
+            mv --no-target-directory -- "$restore_rollback_dir/original" "$data_dir" || rollback_failed=1
         fi
         if [[ "$rollback_failed" -eq 0 ]]; then
             if [[ "$restore_had_existing_data" -eq 1 ]]; then
